@@ -7,6 +7,7 @@
 #include <thread>
 #include <utility>
 
+#include "les_predictor/les_predictor.hpp"
 #include "openvino/genai/cache_eviction.hpp"
 
 #ifdef __APPLE__
@@ -192,6 +193,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         set_foreign_tensor_name_prefix(*m_generation_config.adapters,
                                       m_inputs_embedder ? m_inputs_embedder->get_lora_tensor_prefix() : std::nullopt);
         m_adapter_controller = AdapterController(model, *m_generation_config.adapters, device);
+    }
+    // lookahead expert scheduling: the LES predictor heads run in the device plugin, apart from the model
+    std::optional<LESPredictor> les_predictor;
+    if (les::extract_from_properties(filtered_properties, les_predictor)) {
+        les::add_plugin_properties(filtered_properties, device, model, *les_predictor);
     }
     // Extract sampler_num_threads property if exists and remove it from properties
     size_t sampler_num_threads = std::thread::hardware_concurrency();
@@ -467,10 +473,13 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_validate_linear_verifi
         }
 
         const auto& sampling_params = sequence_group->get_sampling_parameters();
+        // experiment: sampled prompt-lookup verification on linear attention — the exact-sampling
+        // machinery from #4769 records per-token distributions; whether the LA rewind reproduces
+        // the target distribution must be checked statistically (see tests with TV metric)
         OPENVINO_ASSERT(!m_scheduler->get_config().enable_prefix_caching ||
                             ((m_model_input_type == ModelInputType::TOKENS || supports_embedding_prefix_verification()) &&
-                             sampling_params.is_greedy_decoding()),
-                        "Prefix linear-attention verification requires greedy decoding and a supported strategy for embedding input");
+                             (sampling_params.is_greedy_decoding() || sampling_params.is_multinomial())),
+                        "Prefix linear-attention verification requires greedy or multinomial decoding and a supported strategy for embedding input");
         OPENVINO_ASSERT(sampling_params.assistant_confidence_threshold == 0.f,
                         "Linear-attention verifier speculative decoding supports a static candidate count only; assistant_confidence_threshold>0 (dynamic candidate count) is not yet supported.");
         OPENVINO_ASSERT(sampling_params.num_return_sequences == 1,
